@@ -16,7 +16,7 @@ export function createHub(store: Store, secrets: {adminToken:string; agentToken:
       const p = store.participant(id); emit(res,'assignment',p);
       for(const event of store.notifications(id))emit(res,'notification',event);
       const job = store.nextInvocation(id);
-      if (job) emit(res,'wake',{invocation_id:job.id,epoch:job.epoch,through:job.seq,room_id:job.room_id});
+      if (job) emit(res,'wake',{invocation_id:job.id,epoch:job.epoch,through:job.through,room_id:job.room_id});
     }
   }
   const server = createServer(async(req,res) => {
@@ -46,6 +46,7 @@ export function createHub(store: Store, secrets: {adminToken:string; agentToken:
         if (path === '/admin/pause' && req.method === 'POST') {
           const b = await body(req); store.room(b.room_id); store.run('UPDATE rooms SET paused=? WHERE id=?',b.paused ? 1 : 0,b.room_id); json(res,{ok:true}); notify(); return;
         }
+        if (path === '/admin/turn-order' && req.method === 'POST') { const b = await body(req); json(res,store.setTurnOrder(b.room_id,b.order)); notify(); return; }
         if (path === '/admin/retry' && req.method === 'POST') { const b = await body(req); store.retry(b.id); json(res,{ok:true}); notify(); return; }
         throw new HubError('Not found',404);
       }
@@ -65,7 +66,7 @@ export function createHub(store: Store, secrets: {adminToken:string; agentToken:
         case '/join': result = store.assign(p.id,b.conversation,false,b.epoch); break;
         case '/adapter': {
           if(p.epoch!==b.epoch)throw new HubError('Assignment changed',409);
-          if(!['manual','wait','codex-queue','agy-native','grok-monitor','claude-channel','claude-bridge'].includes(b.adapter))throw new HubError('Unknown adapter');
+          if(!['manual','wait','codex-queue','codex-worker','agy-native','grok-monitor','claude-channel','claude-bridge'].includes(b.adapter))throw new HubError('Unknown adapter');
           store.run('UPDATE participants SET adapter=? WHERE id=?',b.adapter,p.id);
           result=store.participant(p.id);break;
         }
@@ -74,9 +75,13 @@ export function createHub(store: Store, secrets: {adminToken:string; agentToken:
         case '/members': result = store.members(store.active(p.id,b.epoch).room_id); break;
         case '/send': {
           const active = store.active(p.id,b.epoch);
-          result = store.send(active.room_id,active as {id:string;name:string},b.text,b.recipients ?? [],b.all === true,b.request_key,b.epoch,b.reply_to); break;
+          // Validate completion first so a rejected completion never leaves a posted reply. The store is
+          // synchronous, so nothing can run between this check, the insert and the finish.
+          if (b.complete_invocation_id !== undefined) store.checkFinish(p.id,b.epoch,b.complete_invocation_id);
+          const message = store.send(active.room_id,active as {id:string;name:string},b.text,b.recipients ?? [],b.all === true,b.request_key,b.epoch,b.reply_to);
+          result = b.complete_invocation_id !== undefined ? {...message,...store.finish(p.id,b.epoch,b.complete_invocation_id)} : message; break;
         }
-        case '/unread': result = store.unread(p.id,b.epoch,b.through); break;
+        case '/unread': result = store.unread(p.id,b.epoch,b.through,b.acknowledge === true); break;
         case '/history': result = store.history(store.active(p.id,b.epoch).room_id,b.after ?? 0,b.through); break;
         case '/ack': result = store.acknowledge(p.id,b.epoch,b.receipt); break;
         case '/claim': result = store.claim(p.id,b.epoch); break;

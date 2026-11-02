@@ -65,6 +65,8 @@ export class Store {
       );
       CREATE INDEX IF NOT EXISTS notifications_pending ON notifications(participant_id,acknowledged);
     `);
+    // Rooms created before turn ordering existed have no order: recipients respond in parallel.
+    if (!this.all('PRAGMA table_info(rooms)').some(c => c.name === 'turn_order')) this.run('ALTER TABLE rooms ADD COLUMN turn_order TEXT');
   }
   all(sql: string, ...args: any[]): Row[] { return this.db.prepare(sql).all(...args) as Row[]; }
   one(sql: string, ...args: any[]): Row | undefined { return this.db.prepare(sql).get(...args) as Row | undefined; }
@@ -81,8 +83,28 @@ export class Store {
     if (this.one('SELECT id FROM rooms WHERE name=?', clean)) throw new HubError('Conversation name already exists', 409);
     const id = randomUUID(); this.run('INSERT INTO rooms(id,name) VALUES(?,?)', id, clean); return this.room(id);
   }
+  turnOrder(roomId: string): string[] { const raw = this.room(roomId).turn_order; return raw ? JSON.parse(raw) : []; }
+  setTurnOrder(roomId: string, order: unknown) {
+    return this.transaction(() => {
+      this.room(roomId);
+      if (!Array.isArray(order) || order.length > 50 || order.some(id => typeof id !== 'string')) throw new HubError('Turn order must be a list of participant IDs');
+      if (new Set(order).size !== order.length) throw new HubError('Turn order lists a participant twice');
+      const members = this.members(roomId);
+      if (order.some(id => !members.some(p => p.id === id))) throw new HubError('Turn order may only list participants assigned to this room', 409);
+      this.run('UPDATE rooms SET turn_order=? WHERE id=?', order.length ? JSON.stringify(order) : null, roomId);
+      return this.room(roomId);
+    });
+  }
+  // An ordered recipient waits until every earlier-ordered recipient of the same message has completed or been canceled.
+  // failed/uncertain earlier turns keep blocking so the human can inspect and retry them. Unordered recipients never wait.
+  waitingForTurn(job: Row, roomId: string) {
+    const order = this.turnOrder(roomId), index = order.indexOf(job.participant_id);
+    if (index <= 0) return false;
+    const earlier = order.slice(0, index);
+    return !!this.one(`SELECT id FROM invocations WHERE message_id=? AND participant_id IN (${earlier.map(() => '?').join(',')}) AND status NOT IN ('completed','canceled') LIMIT 1`, job.message_id, ...earlier);
+  }
   register(name: unknown, role: unknown, adapter = 'manual') {
-    if (!['manual','claude-channel','claude-bridge','codex-queue','agy-native','grok-monitor','wait'].includes(adapter)) throw new HubError('Unknown adapter');
+    if (!['manual','claude-channel','claude-bridge','codex-queue','codex-worker','agy-native','grok-monitor','wait'].includes(adapter)) throw new HubError('Unknown adapter');
     if (typeof role !== 'string' || role.length > 240) throw new HubError('Role must be plain text, at most 240 characters');
     const id = randomUUID(), token = randomBytes(32).toString('hex');
     this.run('INSERT INTO participants(id,name,role,token_hash,adapter) VALUES(?,?,?,?,?)', id, requireText(name, 'Name'), role, digest(token), adapter);
@@ -205,10 +227,15 @@ export class Store {
     const next=messages.at(-1)?.seq??after;
     return { messages, next, through: end, has_more: next < end };
   }
-  unread(id: string, epoch: number, through?: number) {
+  unread(id: string, epoch: number, through?: number, acknowledge = false): Row & { messages: Row[] } {
     const p = this.active(id, epoch);
     const cursor = this.one('SELECT seq FROM cursors WHERE participant_id=? AND room_id=?', id, p.room_id)!.seq;
     const page = this.history(p.room_id, cursor, through);
+    // Opt-in: advance the cursor now and save the agent a separate acknowledge round-trip.
+    if (acknowledge) {
+      this.run('UPDATE cursors SET seq=MAX(seq,?) WHERE participant_id=? AND room_id=?', page.next, id, p.room_id);
+      return { ...page, acknowledged_through: page.next, epoch, room_id: p.room_id };
+    }
     const receipt = randomUUID();
     this.run('INSERT INTO deliveries VALUES(?,?,?,?,?,?)', receipt, id, p.room_id, epoch, cursor, page.next);
     return { ...page, receipt, epoch, room_id: p.room_id };
@@ -223,12 +250,16 @@ export class Store {
       return { acknowledged_through: d.to_seq };
     });
   }
-  nextInvocation(id: string) {
+  nextInvocation(id: string): Row | undefined {
     const p = this.participant(id);
     if (!p.room_id || this.room(p.room_id).paused) return undefined;
     if (this.one("SELECT id FROM invocations WHERE participant_id=? AND epoch=? AND status IN ('notified','uncertain')", id,p.epoch)) return undefined;
-    return this.one(`SELECT i.*,m.seq,m.room_id FROM invocations i JOIN messages m ON m.id=i.message_id
+    const job = this.one(`SELECT i.*,m.seq,m.room_id FROM invocations i JOIN messages m ON m.id=i.message_id
       WHERE i.participant_id=? AND i.epoch=? AND i.status='pending' AND m.room_id=? ORDER BY m.seq LIMIT 1`, id,p.epoch,p.room_id);
+    // Keep per-agent FIFO: a waiting oldest job holds back later ones. Order is total, so waits cannot cycle.
+    if (!job || this.waitingForTurn(job, p.room_id)) return undefined;
+    // seq identifies the trigger; through lets a later turn read replies posted by earlier turns.
+    return { ...job, through: this.room(p.room_id).head };
   }
   claim(id: string, epoch: number): Row | null {
     return this.transaction(() => {
@@ -238,16 +269,23 @@ export class Store {
       return { ...job, status: 'notified' };
     });
   }
-  finish(id: string, epoch: number, invocationId: string) {
+  // Throws unless finish() would succeed; lets send-and-complete reject before posting anything.
+  checkFinish(id: string, epoch: number, invocationId: unknown) {
     const p = this.active(id,epoch);
     const job = this.one('SELECT i.*,m.seq FROM invocations i JOIN messages m ON m.id=i.message_id WHERE i.id=? AND i.participant_id=? AND i.epoch=? AND m.room_id=?', invocationId,id,epoch,p.room_id);
     if (!job || job.status !== 'notified') throw new HubError('Invocation is not active',409);
     const cursor = this.one('SELECT seq FROM cursors WHERE participant_id=? AND room_id=?',id,p.room_id)!.seq;
     if (cursor < job.seq) throw new HubError('Read and acknowledge context through the triggering message first',409);
+  }
+  finish(id: string, epoch: number, invocationId: string) {
+    this.checkFinish(id,epoch,invocationId);
     this.run("UPDATE invocations SET status='completed' WHERE id=?", invocationId);
     return { completed: invocationId };
   }
-  jobs(roomId: string) { return this.all(`SELECT i.id,i.participant_id,i.status,i.error,m.seq,p.name FROM invocations i JOIN messages m ON m.id=i.message_id JOIN participants p ON p.id=i.participant_id WHERE m.room_id=? ORDER BY m.seq DESC LIMIT 100`,roomId); }
+  jobs(roomId: string): Row[] {
+    return this.all(`SELECT i.id,i.message_id,i.participant_id,i.status,i.error,m.seq,p.name FROM invocations i JOIN messages m ON m.id=i.message_id JOIN participants p ON p.id=i.participant_id WHERE m.room_id=? ORDER BY m.seq DESC LIMIT 100`,roomId)
+      .map(({message_id,...job}) => ({...job,waiting_for_turn:job.status==='pending'&&this.waitingForTurn({...job,message_id},roomId)}));
+  }
   retry(id: string) {
     const job = this.one('SELECT i.*,m.room_id FROM invocations i JOIN messages m ON m.id=i.message_id WHERE i.id=?',id);
     if (!job) throw new HubError('Invocation not found',404);

@@ -50,8 +50,8 @@ for(const mode of ['claude-channel','codex-queue','claude-bridge','agy-native'])
       const deadline=new Promise((_,reject)=>{timer=setTimeout(()=>reject(new Error('Adapter did not dispatch')),4000);});
       const output=await Promise.race([received,deadline]).finally(()=>clearTimeout(timer));
       if(mode==='claude-channel') {
-        assert.equal(output.meta.participant_id,participant.id);assert.match(output.content,/sequence 2/);
-      } else if(bridge){assert.match(output.message.content,new RegExp(participant.id));assert.match(output.message.content,/sequence 2/);}
+        assert.equal(output.meta.participant_id,participant.id);assert.match(output.content,/through 2 and acknowledge:true/);
+      } else if(bridge){assert.match(output.message.content,new RegExp(participant.id));assert.match(output.message.content,/through 2 and acknowledge:true/);}
       else if(mode==='agy-native'){
         assert.deepEqual(output.slice(0,3),['agentapi','send-message',thread]);
         assert.match(output[3],new RegExp(participant.id));assert.doesNotMatch(output[3],/Addressed request|private-test-token/);

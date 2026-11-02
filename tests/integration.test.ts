@@ -53,8 +53,11 @@ test('real MCP SDK handshake, separate session identities, explicit mentions, sw
     const answer=await invoke('send_message',{participant_id:b.id,epoch:b.epoch,text:'Answer to A',reply_to:[page.messages[0].id],request_key:randomUUID()});
     assert.equal(answer.reply_to[0].sender_id,a.id);
     const replyWake=await invoke('wait_for_message',{participant_id:a.id,timeout_seconds:2});assert.equal(replyWake.invocation.seq,2);
-    const replyPage=await invoke('read_unread',{participant_id:a.id,epoch:a.epoch,through:replyWake.invocation.seq});
-    assert.equal(replyPage.messages[1].reply_to[0].id,page.messages[0].id);
+    // Two-call wake path through the real MCP tool schemas: read with acknowledge, reply with completion.
+    const replyPage=await invoke('read_unread',{participant_id:a.id,epoch:a.epoch,through:replyWake.invocation.through,acknowledge:true});
+    assert.equal(replyPage.messages[1].reply_to[0].id,page.messages[0].id);assert.equal(replyPage.acknowledged_through,2);
+    const done=await invoke('send_message',{participant_id:a.id,epoch:a.epoch,text:'Thanks',request_key:randomUUID(),complete_invocation_id:replyWake.invocation.id});
+    assert.equal(done.completed,replyWake.invocation.id);assert.equal(s.jobs(s.participant(a.id).room_id).find(j=>j.id===replyWake.invocation.id)!.status,'completed');
     await assert.rejects(()=>invoke('join_conversation',{participant_id:b.id,conversation:'Y',name:'B',role:''}),/switch_conversation/);
     const switched=await invoke('switch_conversation',{participant_id:b.id,epoch:b.epoch,conversation:'Y'});assert.equal(switched.epoch,2);
     await assert.rejects(()=>invoke('send_message',{participant_id:b.id,epoch:1,text:'stale',request_key:randomUUID()}),/Assignment/);

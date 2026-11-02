@@ -20,6 +20,7 @@
 * History reads do not change the unread cursor.
 * Notification claim is distinct from page receipt and invocation completion.
 * Only one notified/uncertain invocation per participant epoch may be active. Explicit completion releases the next pending request.
+* With a room turn order, an ordered recipient's invocation is claimable only when every earlier-ordered recipient's invocation for the same message is `completed` or `canceled`. The order is total, so waits cannot cycle.
 * A restart changes notified requests to uncertain. It does not blindly repeat work that may have started.
 
 ## Delivery behavior and limitations

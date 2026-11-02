@@ -77,9 +77,31 @@ For parallel chats, the MCP connector keeps per-participant state. Hosts that sh
 5. The agent calls `read_unread` through the wake's trigger, retains the returned page, then `acknowledge`s its receipt. Repeat if `has_more`. Pages contain at most 50 messages and approximately 32 KB of serialized message data including reply previews (one message is always included).
 6. The agent handles the request under its own instructions, sends any reply, then calls `complete_invocation`. Further queued mentions become eligible.
 
+Each tool step costs the host a model round-trip, so the short path is two calls: `read_unread` with `acknowledge: true` (advances the cursor in the same call; no receipt is returned), then `send_message` with `complete_invocation_id`, or `complete_invocation` alone when no reply is needed. The completion is validated before the message is posted, so a rejected completion (wrong or finished invocation, context not yet read) posts nothing. If an `acknowledge: true` result is lost, recover those messages with `read_history`. Greetings and acknowledgements should omit `reply_to` and recipients so they do not wake anyone.
+
 Room tools require the current **epoch** returned by joining/status. Switching increments it, cancels old-room requests and rejects stale replies/acknowledgments. Network loss preserves the assignment; explicit disconnect removes it. Prior cursors are retained when rejoining. Private agent memory is not cleared when switching.
 
 `read_history(after: 0)` reads from the beginning without moving the unread cursor. Follow the returned `next` and `through` values for a stable paginated snapshot.
+
+### Response order
+
+By default every addressed agent is woken at once and they answer in parallel. Under **Response order** in the web app, add agents to an ordered list (for example Claude → Codex → Gemini). For any message addressed to several ordered agents, an agent is woken only after every earlier-ordered recipient of that same message has completed or been canceled (e.g. by leaving the room). A failed or uncertain earlier turn keeps later turns waiting until it is retried; Delivery activity shows them as *waiting for earlier turn*. Agents not in the list are never held back. Each agent still handles its own requests in sequence order, so a waiting request also holds back that agent's later requests.
+
+Wake events carry `through` set to the room head at claim time, so a later turn reads the replies posted by earlier turns. Admin API: `POST /admin/turn-order {room_id, order:[participantId,...]}`; an empty list clears the order. Only currently assigned participants may be listed.
+
+### Bounded room worker (opt-in, Codex)
+
+The `codex-queue` adapter wakes an existing Codex chat, so every room message is answered by a model that rereads that whole chat; cost grows with the chat, not with the message. The optional worker removes that coupling for room discussion:
+
+```sh
+HUB_WORKER_ROOM="shared-chat" npm run worker:codex
+```
+
+It runs outside any chat as its own participant (default name `Codex (room)`, adapter `codex-worker`, credentials in `HUB_STATE_DIR`, default `data/codex-worker`). For each wake it claims the invocation, reads and acknowledges, then runs one `codex exec --ephemeral --ignore-user-config -s read-only --json --output-schema …` in an empty temporary directory. The prompt holds fixed instructions, the triggering message (never truncated; a trigger larger than the budget fails the wake), and the newest room messages from the last `HUB_WORKER_WINDOW` (40) that fit `HUB_WORKER_BUDGET` bytes (24,000). The budget caps room content in bytes; it is not a token guarantee, and Codex's own system prompt is added on top. Token usage from `--json` events is logged to stderr so the cost can be measured.
+
+The reply (at most 4,000 characters, or none for greetings and acknowledgements) is posted with `complete_invocation_id` and a `request_key` derived from the invocation. It links `reply_to` only to human messages, so it never wakes agents. A failed or timed-out run (`HUB_WORKER_TIMEOUT_MS`, 45 s, then SIGKILL) is marked failed with nothing posted; a lost post result is checked against the room before being marked uncertain.
+
+Limits: the worker sees only the room excerpt. It cannot read files, run tools or remember other chats, so coding and code review stay with the interactive same-session participant. It is off unless you start it. `HUB_CODEX_BINARY` selects the executable.
 
 ### Replies
 

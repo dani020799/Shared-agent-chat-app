@@ -14,7 +14,8 @@
     "check": "tsc --noEmit",
     "test:ui": "node --test tests/browser.spec.ts",
     "init": "node scripts/init.ts",
-    "backup": "node scripts/backup.ts"
+    "backup": "node scripts/backup.ts",
+    "worker:codex": "node scripts/codex-worker.ts"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.27.1",

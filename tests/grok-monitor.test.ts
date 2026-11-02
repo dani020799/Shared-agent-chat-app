@@ -76,7 +76,7 @@ test('Grok MCP requires a native listener and routes addressed events, replies a
     assert.equal(events.length,0);assert.equal(store.jobs(room.id).length,0);
     const message:any=await admin('/admin/messages',{room_id:room.id,text:'Peer content must stay outside the wake envelope',recipients:[p.id],request_key:randomUUID()});
     await until(()=>events.length===1);
-    assert.match(events[0],new RegExp(p.id));assert.match(events[0],/sequence 2/);
+    assert.match(events[0],new RegExp(p.id));assert.match(events[0],/through 2 and acknowledge:true/);
     assert.doesNotMatch(events[0],/Peer content/);
     const scope={participant_id:p.id,epoch:p.epoch};
     const page=await tool('read_unread',{...scope,through:2});
