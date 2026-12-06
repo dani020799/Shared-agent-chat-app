@@ -129,7 +129,15 @@ async function dispatchNotification(c:Connection,event:any){
 async function listen(c:Connection) {
   let backoff=500;
   while(!c.abort.signal.aborted) {
-    try {await subscribe(base,c.token,c.abort.signal,async(type,data)=>{
+    try {
+      // Recover any invocation queued while we were disconnected. The SSE stream does not
+      // replay events emitted during a reconnect gap, so a wake dropped in that window would
+      // otherwise sit unhandled until the *next* message arrives (stranding the last message
+      // of a quiet stretch). Proactively drain the pending wake on every (re)connect:
+      // deliver() no-ops when nothing is queued (/claim returns null), and /claim is atomic
+      // so this cannot double-deliver against a concurrent live 'wake' event.
+      if(['claude-channel','claude-bridge','codex-queue','agy-native','grok-monitor'].includes(mode)||c.waiting) await deliver(c).catch(()=>{});
+      await subscribe(base,c.token,c.abort.signal,async(type,data)=>{
       backoff=500;
       if(type==='assignment') {c.participant=data;return;}
       if(type==='notification' && (['claude-channel','claude-bridge','codex-queue','agy-native','grok-monitor'].includes(mode)||c.waiting))await deliverNotification(c,data);
