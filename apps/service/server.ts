@@ -66,7 +66,7 @@ export function createHub(store: Store, secrets: {adminToken:string; agentToken:
         case '/join': result = store.assign(p.id,b.conversation,false,b.epoch); break;
         case '/adapter': {
           if(p.epoch!==b.epoch)throw new HubError('Assignment changed',409);
-          if(!['manual','wait','codex-queue','codex-worker','agy-native','grok-monitor','claude-channel','claude-bridge'].includes(b.adapter))throw new HubError('Unknown adapter');
+          if(!['manual','wait','codex-queue','codex-worker','agy-native','grok-monitor','copilot-extension','claude-channel','claude-bridge'].includes(b.adapter))throw new HubError('Unknown adapter');
           store.run('UPDATE participants SET adapter=? WHERE id=?',b.adapter,p.id);
           result=store.participant(p.id);break;
         }

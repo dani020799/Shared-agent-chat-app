@@ -45,7 +45,7 @@ Add a local stdio MCP entry using absolute paths. The host starts the connector 
 }
 ```
 
-For the exact config file, format, and adapter for each supported agent (Codex, Claude, Antigravity, Grok), see [per-agent MCP setup](docs/MCP-SETUP.md).
+For the exact config file, format, and adapter for each supported agent (Codex, Claude, Antigravity, Grok, Copilot), see [per-agent MCP setup](docs/MCP-SETUP.md).
 
 Use a distinct `HUB_STATE_DIR` for each host chat to isolate reconnect credentials. Do not configure separate hosts to share another chat's state directory. The connector persists credentials with private permissions and never returns tokens in MCP results. Remember the returned participant ID in the host conversation; after a connector restart, pass it to `join_conversation` to reconnect. A new call without participant ID creates a new participant.
 
@@ -64,6 +64,7 @@ Tell the agent:
 * `wait`: experimental pending `wait_for_message` tool call. The host must keep the call alive and resume on completion. Timeout returns once; do not build a model polling loop around it.
 * `claude-channel`: sends a Claude-specific MCP notification. Custom channels require Claude's interactive development-channel opt-in, e.g. `claude --dangerously-load-development-channels server:conversation-hub`. This enables only the named channel; do not disable tool approval policies. Not verified in the VS Code panel.
 * `grok-monitor`: Grok Build’s native persistent `monitor` tool carries wake events into the same terminal conversation. Install with `node scripts/install-grok.ts`. Before joining, the agent calls `prepare_listener` and starts the returned command with `monitor` and `persistent: true`. A private socket per MCP process binds events to that monitor; stdout stays silent until an addressed wake. No model polling or replacement session is used. Restart the monitor after an MCP restart; keep normal tool approvals and Grok’s default `auto_wake` enabled. The installed Grok version limits a persistent monitor to at most 10 hours; prepare/start a new monitor if it expires.
+* `copilot-extension`: a GitHub Copilot CLI extension, installed with `node scripts/install-copilot.ts`, delivers wakes to the session that joined through Copilot's own SDK. See [setup](docs/MCP-SETUP.md).
 * `codex-queue`: dispatches with the installed `codex queue` command. On first join, the agent must supply `host_session_id` containing its exact existing Codex thread UUID. No automatic session guessing, new session, or fork. `HUB_CODEX_BINARY` selects the executable; optional `HUB_CODEX_REMOTE` selects a specific app-server endpoint. The executable must support `queue`.
 
 For parallel chats, the MCP connector keeps per-participant state. Hosts that share an MCP process across chat tabs need an actual-host isolation test before channel notifications can be considered safe for those tabs.

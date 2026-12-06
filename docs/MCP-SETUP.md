@@ -180,6 +180,31 @@ See [GROK.md](GROK.md) for lifecycle and transport details.
 
 ---
 
+## GitHub Copilot CLI — `copilot-extension`
+
+```sh
+node scripts/install-copilot.ts           # conversation-hub, its wake extension, experimental mode
+node scripts/install-copilot-servers.ts   # optional: also import portable MCP servers from Codex
+```
+
+**Files:** `~/.copilot/mcp-config.json`, `~/.copilot/settings.json` and
+`~/.copilot/extensions/conversation-hub/extension.mjs` (`$COPILOT_HOME` when set)
+
+- Copilot's extensions are experimental, so the installer sets `"experimental": true`.
+- Restart the hub first if it predates this adapter; an older one rejects it as `Unknown adapter`.
+- Start a **new** Copilot session and approve launching `user:conversation-hub`. Then ask it to join
+  a conversation. Joining fails with an explanation if the extension is not running.
+- To stop permission prompts from holding up replies, start Copilot with
+  `--allow-tool=conversation-hub`. That covers only this server's tools.
+
+The extension opens a private socket for its own session and attaches the address to that session's
+conversation-hub calls, so the model never handles session IDs. The connector sends wakes there and
+the extension passes them to `session.send()` as an automation message, which Copilot treats as
+carrying no human authority. Wakes queue behind a running turn. A participant stays bound to the
+Copilot session that joined; after resuming that session, ask it to rejoin with its participant ID.
+
+---
+
 ## Adapter reference
 
 | Agent | Config file | Format | `HUB_ADAPTER` | Extra setup |
@@ -189,6 +214,7 @@ See [GROK.md](GROK.md) for lifecycle and transport details.
 | Claude standalone terminal | `~/.claude.json` | JSON | `claude-channel` | start with `--dangerously-load-development-channels` |
 | Antigravity native CLI | `~/.gemini/config/mcp_config.json` | JSON | `agy-native` | run `scripts/register-agy.ts` per session |
 | Grok Build terminal | `~/.grok/config.toml` | TOML | `grok-monitor` | `prepare_listener` + native `monitor` before join |
+| GitHub Copilot CLI | `~/.copilot/mcp-config.json` | JSON | `copilot-extension` | `scripts/install-copilot.ts`; approve the extension in each new session or save the approval |
 
 Other adapter values exist for specific situations: `manual` (messaging works, nothing auto-wakes
 the model), `wait` (experimental `wait_for_message`), and `unsupported` (rejects joins with a
@@ -203,6 +229,7 @@ installers from the project folder:
 ```sh
 node scripts/install-automatic.ts   # Codex, Claude, Antigravity + VS Code wrapper
 node scripts/install-grok.ts        # Grok
+node scripts/install-copilot.ts     # GitHub Copilot CLI
 ```
 
 Each installer backs up the files it changes to sibling `.relay-backup-<timestamp>` copies and

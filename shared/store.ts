@@ -108,7 +108,7 @@ export class Store {
     return !!this.one(`SELECT id FROM invocations WHERE message_id=? AND participant_id IN (${earlier.map(() => '?').join(',')}) AND status NOT IN ('completed','canceled') LIMIT 1`, job.message_id, ...earlier);
   }
   register(name: unknown, role: unknown, adapter = 'manual') {
-    if (!['manual','claude-channel','claude-bridge','codex-queue','codex-worker','agy-native','grok-monitor','wait'].includes(adapter)) throw new HubError('Unknown adapter');
+    if (!['manual','claude-channel','claude-bridge','codex-queue','codex-worker','agy-native','grok-monitor','copilot-extension','wait'].includes(adapter)) throw new HubError('Unknown adapter');
     if (typeof role !== 'string' || role.length > 240) throw new HubError('Role must be plain text, at most 240 characters');
     const id = randomUUID(), token = randomBytes(32).toString('hex');
     this.run('INSERT INTO participants(id,name,role,token_hash,adapter) VALUES(?,?,?,?,?)', id, requireText(name, 'Name'), role, digest(token), adapter);
