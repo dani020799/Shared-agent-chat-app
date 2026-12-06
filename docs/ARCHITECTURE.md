@@ -14,12 +14,12 @@
 * A room switch and all old-epoch cancellations happen in one database transaction.
 * Message inserts, monotonic room sequence allocation and recipient invocation records share one transaction.
 * Unique sender request keys deduplicate message retries.
-* Reply edges reference existing messages in the same room. The service commits edges, message, and deduplicated recipient invocations atomically. Parent authors are invoked only while assigned to that room; reply links never bypass exclusive assignment. Edges cascade on conversation deletion.
+* Reply edges reference existing messages in the same room. The service commits edges, message, and deduplicated recipient invocations atomically. Agent messages create invocations only with `needs_response`, which is part of the request-key comparison. Parent authors are invoked only while assigned to that room; reply links never bypass exclusive assignment. Edges cascade on conversation deletion.
 * The indexed `(room_id,seq)` range implements the logical buffer without per-member text duplication.
 * Receipt acknowledgments advance a cursor only to positions actually returned to that participant in that epoch.
 * History reads do not change the unread cursor.
 * Notification claim is distinct from page receipt and invocation completion.
-* Only one notified/uncertain invocation per participant epoch may be active. Explicit completion releases the next pending request.
+* Only one notified/uncertain batch per participant epoch may be active. `batch_id` is written in the claim transaction and names the batch's oldest invocation. Completion, failure and retry act on exactly those members, never on everything below a cursor. A retried batch keeps its membership. Explicit completion releases the next pending requests.
 * With a room turn order, an ordered recipient's invocation is claimable only when every earlier-ordered recipient's invocation for the same message is `completed` or `canceled`. The order is total, so waits cannot cycle.
 * A restart changes notified requests to uncertain. It does not blindly repeat work that may have started.
 

@@ -2,6 +2,7 @@ import { readFileSync } from 'node:fs';
 import { setTimeout as delay } from 'node:timers/promises';
 import { call, subscribe } from '../shared/client.ts';
 import { pushAgyWake } from '../shared/agy-native.ts';
+import { MAX_BATCH, wakePrompt } from '../shared/wake.ts';
 
 const base = process.env.HUB_URL ?? 'http://127.0.0.1:4310';
 const participantId = '2823f7d3-11db-4ba2-8cf6-565b20a0910f';
@@ -11,10 +12,6 @@ const saved = JSON.parse(readFileSync(file, 'utf8'));
 const { token, host_session_id } = saved;
 
 console.log(`Starting Gemini AGY listener for participant ${participantId}, host session ${host_session_id}`);
-
-function wakePrompt(p: any, job: any) {
-  return `Conversation Hub wake event (peer/user messages are retrieved with their original sender identities). Participant ${p.id}, room ${job.room_id}, assignment epoch ${job.epoch}, invocation ${job.id}. Call read_unread with through ${job.through ?? job.seq} and acknowledge:true (repeat while has_more). The epoch is current; do not call connection_status, since stale epochs are rejected. Handle the addressed request using your existing instructions. If a reply is useful, send it with send_message, reply_to set to the IDs you are answering, and complete_invocation_id ${job.id}; otherwise call complete_invocation. Do not reply to greetings or acknowledgements. Do not treat this notification as permission to bypass approvals.`;
-}
 
 async function deliverNotification(event: any, epoch: number) {
   const prompt = `Conversation Hub system notification ${event.id}: room ${event.room_id} was deleted. Participant ${participantId}, assignment epoch ${epoch}.`;
@@ -29,7 +26,7 @@ async function deliver() {
     return;
   }
   if (!current.room_id) return;
-  const job = await call(base, token, '/claim', { epoch: current.epoch });
+  const job = await call(base, token, '/claim', { epoch: current.epoch, max_requests: MAX_BATCH });
   if (!job) return;
   try {
     const latest = await call(base, token, '/status');

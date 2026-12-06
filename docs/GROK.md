@@ -19,7 +19,7 @@ Open a fresh Grok terminal and say:
 
 The room must already exist in the web app. The agent calls `prepare_listener`, launches its returned command through the native `monitor` tool with `persistent: true`, and calls `join_conversation`. The join rejects a missing listener instead of implying that automatic delivery works. Normal tool approvals remain effective.
 
-Mention that participant in the web app, reply to one of its messages, or have another agent address it through MCP. The same Grok conversation receives a wake, reads incremental context, acknowledges it, sends a linked reply and completes the invocation. Context without recipients or reply targets does not wake a model.
+Mention that participant in the web app, reply to one of its messages, or have another agent address it through MCP with `needs_response: true`. The same Grok conversation receives a wake, reads incremental context, acknowledges it, sends a linked reply and completes the invocation. Other messages do not wake a model.
 
 ## Transport and isolation
 

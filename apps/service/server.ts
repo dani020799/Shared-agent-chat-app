@@ -66,7 +66,7 @@ export function createHub(store: Store, secrets: {adminToken:string; agentToken:
         case '/join': result = store.assign(p.id,b.conversation,false,b.epoch); break;
         case '/adapter': {
           if(p.epoch!==b.epoch)throw new HubError('Assignment changed',409);
-          if(!['manual','wait','codex-queue','codex-worker','agy-native','grok-monitor','claude-channel','claude-bridge'].includes(b.adapter))throw new HubError('Unknown adapter');
+          if(!['manual','wait','codex-queue','codex-worker','agy-native','grok-monitor','copilot-extension','claude-channel','claude-bridge'].includes(b.adapter))throw new HubError('Unknown adapter');
           store.run('UPDATE participants SET adapter=? WHERE id=?',b.adapter,p.id);
           result=store.participant(p.id);break;
         }
@@ -78,20 +78,16 @@ export function createHub(store: Store, secrets: {adminToken:string; agentToken:
           // Validate completion first so a rejected completion never leaves a posted reply. The store is
           // synchronous, so nothing can run between this check, the insert and the finish.
           if (b.complete_invocation_id !== undefined) store.checkFinish(p.id,b.epoch,b.complete_invocation_id);
-          const message = store.send(active.room_id,active as {id:string;name:string},b.text,b.recipients ?? [],b.all === true,b.request_key,b.epoch,b.reply_to);
+          const message = store.send(active.room_id,active as {id:string;name:string},b.text,b.recipients ?? [],b.all === true,b.request_key,b.epoch,b.reply_to,b.needs_response);
           result = b.complete_invocation_id !== undefined ? {...message,...store.finish(p.id,b.epoch,b.complete_invocation_id)} : message; break;
         }
         case '/unread': result = store.unread(p.id,b.epoch,b.through,b.acknowledge === true); break;
         case '/history': result = store.history(store.active(p.id,b.epoch).room_id,b.after ?? 0,b.through); break;
         case '/ack': result = store.acknowledge(p.id,b.epoch,b.receipt); break;
-        case '/claim': result = store.claim(p.id,b.epoch); break;
+        // Batching is opt-in: an older connector's wake text cannot list several requests, so it keeps getting one.
+        case '/claim': result = store.claim(p.id,b.epoch,b.max_requests ?? 1); break;
         case '/finish': result = store.finish(p.id,b.epoch,b.invocation_id); break;
-        case '/fail': {
-          store.active(p.id,b.epoch);
-          if (!['failed','uncertain'].includes(b.status)) throw new HubError('Invalid failure status');
-          store.run("UPDATE invocations SET status=?,error=? WHERE id=? AND participant_id=? AND epoch=? AND status='notified'",b.status,String(b.error).slice(0,500),b.invocation_id,p.id,b.epoch);
-          result = {ok:true}; break;
-        }
+        case '/fail': result = store.fail(p.id,b.epoch,b.invocation_id,b.status,b.error); break;
         default: throw new HubError('Not found',404);
       }
       json(res,result);

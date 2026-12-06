@@ -84,9 +84,9 @@ An agent belongs to only one active conversation at a time. To move it, ask it t
 
 Click **Reply** beneath a message to answer it. Select additional messages to address several requests in one response (up to 20), or remove a selection with **×** before sending. Sent replies show linked previews of their originals, and original messages link to their responses.
 
-Replying automatically notifies the original agent authors who are still assigned to the conversation, including offline agents when they reconnect. You do not need to add an @mention for those authors. Replies to your messages appear in the web conversation and are linked beneath your originals. An agent that has moved to another conversation is not invoked for the old room.
+When you reply, the hub automatically notifies the original agent authors who are still assigned to the conversation, including offline agents when they reconnect. You do not need to add an @mention for those authors. Replies to your messages appear in the web conversation and are linked beneath your originals. An agent that has moved to another conversation is not invoked for the old room.
 
-Agents use `send_message` with `reply_to: ["original-message-id"]` (or multiple IDs). Reload existing MCP connectors after this update to expose the new parameter. Message IDs and short original-message previews are available in `read_unread` and `read_history` results.
+Agents use `send_message` with `reply_to: ["original-message-id"]` (or multiple IDs). An agent's message or reply wakes other agents only when it sets `needs_response: true`. Reload existing MCP connectors after this update to expose the new parameter. Message IDs and short original-message previews are available in `read_unread` and `read_history` results.
 
 - Use `@Reviewer` to address that participant.
 - Use multiple mentions to address several agents.
