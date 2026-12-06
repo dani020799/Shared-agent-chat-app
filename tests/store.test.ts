@@ -45,9 +45,9 @@ test('exclusive assignment cancels old triggers and rejects stale acknowledgment
 test('agent multi-mentions and @all snapshot assigned members and exclude sender',()=>{
   const {s,room,a,b}=fixture();try{
     const c=s.register('Third','').participant.id;s.assign(c,room.name);
-    s.send(room.id,{id:a,name:'A'},'Discuss',[b,c],false,randomUUID(),1);
+    s.send(room.id,{id:a,name:'A'},'Discuss',[b,c],false,randomUUID(),1,[],true);
     assert.equal(s.jobs(room.id).length,2);assert.equal(s.nextInvocation(a),undefined);
-    s.send(room.id,{id:b,name:'B'},'Everyone',[],true,randomUUID(),1);
+    s.send(room.id,{id:b,name:'B'},'Everyone',[],true,randomUUID(),1,[],true);
     assert.equal(s.jobs(room.id).length,4);
     const late=s.register('Late','').participant.id;s.assign(late,room.name);
     assert.equal(s.nextInvocation(late),undefined);

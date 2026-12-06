@@ -64,10 +64,10 @@ process.stdin.on('data',d=>stdin+=d).on('end',()=>{
     assert.equal(jobOf(2).status,'completed');assert.ok(logs.some(l=>l.includes('input_tokens')),'usage is logged');
     assert.equal(s.nextInvocation(peer.participant.id),undefined,'a worker reply wakes nobody');
 
-    await call(base,peer.token,'/send',{epoch:1,text:'Peer asks the worker',recipients:[w.participant.id],request_key:'p'});
+    await call(base,peer.token,'/send',{epoch:1,text:'Peer asks the worker',recipients:[w.participant.id],needs_response:true,request_key:'p'});
     await drain(o);
-    assert.deepEqual(s.history(room.id).messages.at(-1)!.reply_to,[],'no reply_to for agent triggers, so no ping-pong');
-    assert.equal(s.nextInvocation(peer.participant.id),undefined);
+    assert.deepEqual(s.history(room.id).messages.at(-1)!.reply_to.map((r:any)=>r.seq),[4],'replies to agents are linked');
+    assert.equal(s.nextInvocation(peer.participant.id),undefined,'but a linked reply does not wake the agent, so no ping-pong');
 
     writeFileSync(modeFile,'null');
     await call(base,'admin','/admin/messages',{room_id:room.id,text:'Thanks!',recipients:[w.participant.id],request_key:'c'});
@@ -89,6 +89,13 @@ process.stdin.on('data',d=>stdin+=d).on('end',()=>{
     assert.equal(jobOf(asked.seq).status,'completed');
     const capped=s.history(room.id,0,undefined,100).messages.find(m=>m.request_key===`worker-${jobOf(asked.seq).id}`)!;
     assert.equal(capped.body.length,4000,'replies over 4,000 characters are cut to the cap');
+
+    // A multi-request batch stored before the worker took over is refused whole, never answered in part.
+    const two=[];for(const key of ['g','h'])two.push(await call(base,'admin','/admin/messages',{room_id:room.id,text:`Stored ${key}`,recipients:[w.participant.id],request_key:key}));
+    const stored=await call(base,w.token,'/claim',{epoch:1,max_requests:2});assert.equal(stored.requests.length,2);
+    await call(base,w.token,'/fail',{epoch:1,invocation_id:stored.id,status:'failed',error:'x'});s.retry(stored.id);
+    const head=s.room(room.id).head;await drain(o);assert.equal(s.room(room.id).head,head);
+    for(const m of two){assert.equal(jobOf(m.seq).status,'failed');assert.match(jobOf(m.seq).error,/one at a time/);}
 
     // A reused worker already in another room fails clearly instead of answering in the wrong room.
     await call(base,'admin','/admin/rooms',{name:'Other'});

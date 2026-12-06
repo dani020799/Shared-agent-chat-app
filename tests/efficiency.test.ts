@@ -25,11 +25,12 @@ test('a wake can be handled in two calls: read with acknowledge, reply with comp
     await assert.rejects(()=>call(base,r.token,'/send',reply),/not active/,'a retry is rejected before posting; the original reply stands');
     assert.equal(s.history(room.id).messages.length,2);
     await call(base,'admin','/admin/messages',{room_id:room.id,text:'Again',recipients:[r.participant.id],request_key:'two'});
-    const next=await call(base,r.token,'/claim',{epoch:1});
+    await call(base,'admin','/admin/messages',{room_id:room.id,text:'And again',recipients:[r.participant.id],request_key:'three'});
+    const next=await call(base,r.token,'/claim',{epoch:1});assert.deepEqual(next.requests,[3],'connectors that do not ask for a batch get one request');
     await assert.rejects(()=>call(base,r.token,'/send',{epoch:1,text:'Early',request_key:'early',complete_invocation_id:next.id}),/acknowledge/);
     await assert.rejects(()=>call(base,r.token,'/send',{epoch:1,text:'Wrong',request_key:'wrong',complete_invocation_id:'not-an-invocation'}),/not active/);
     await assert.rejects(()=>call(base,r.token,'/send',{epoch:1,text:'Stale',request_key:'stale',complete_invocation_id:job.id}),/not active/);
-    assert.deepEqual(s.history(room.id).messages.map(m=>m.body),['Do it','Done','Again'],'rejected completions post nothing');
+    assert.deepEqual(s.history(room.id).messages.map(m=>m.body),['Do it','Done','Again','And again'],'rejected completions post nothing');
     assert.equal(s.jobs(room.id).find(j=>j.id===next.id)!.status,'notified');
   } finally {hub.closeStreams();hub.server.close();s.close();}
 });

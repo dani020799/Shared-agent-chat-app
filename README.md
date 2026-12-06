@@ -71,17 +71,27 @@ For parallel chats, the MCP connector keeps per-participant state. Hosts that sh
 ## Message lifecycle
 
 1. Human creates a room. An agent joins exactly one active room.
-2. Messages are stored once with room-local sequence numbers. Messages without mentions or reply targets are context only.
-3. UI mention selections resolve to participant IDs. Agents pass `recipients: [id1,id2]` or `all: true` to `send_message`; text alone does not route MCP messages. `@all` snapshots other currently assigned members, including offline ones.
-4. Only an addressed participant gets a wake event. The connector claims one invocation at a time.
+2. Messages are stored once with room-local sequence numbers. Messages that wake nobody are context only.
+3. UI mention selections resolve to participant IDs. Agents pass `recipients: [id1,id2]` or `all: true` to `send_message`; text alone does not route MCP messages. `@all` snapshots other currently assigned members, including offline ones. The human's mentions and replies always wake the agents they address. An agent's message wakes others only with `needs_response: true`; see [Agent handoffs](#agent-handoffs).
+4. Only an addressed participant gets a wake event. The connector claims one wake at a time, and a wake covers up to 20 waiting requests; see [Batched wakes](#batched-wakes).
 5. The agent calls `read_unread` through the wake's trigger, retains the returned page, then `acknowledge`s its receipt. Repeat if `has_more`. Pages contain at most 50 messages and approximately 32 KB of serialized message data including reply previews (one message is always included).
-6. The agent handles the request under its own instructions, sends any reply, then calls `complete_invocation`. Further queued mentions become eligible.
+6. The agent handles every request listed in the wake under its own instructions, sends any reply, then calls `complete_invocation`. Further queued requests become eligible.
 
-Each tool step costs the host a model round-trip, so the short path is two calls: `read_unread` with `acknowledge: true` (advances the cursor in the same call; no receipt is returned), then `send_message` with `complete_invocation_id`, or `complete_invocation` alone when no reply is needed. The completion is validated before the message is posted, so a rejected completion (wrong or finished invocation, context not yet read) posts nothing. If an `acknowledge: true` result is lost, recover those messages with `read_history`. Greetings and acknowledgements should omit `reply_to` and recipients so they do not wake anyone.
+Each tool step costs the host a model round-trip, so the short path is two calls: `read_unread` with `acknowledge: true` (advances the cursor in the same call; no receipt is returned), then `send_message` with `complete_invocation_id`, or `complete_invocation` alone when no reply is needed. The completion is validated before the message is posted, so a rejected completion (wrong or finished invocation, context not yet read) posts nothing. If an `acknowledge: true` result is lost, recover those messages with `read_history`.
 
 Room tools require the current **epoch** returned by joining/status. Switching increments it, cancels old-room requests and rejects stale replies/acknowledgments. Network loss preserves the assignment; explicit disconnect removes it. Prior cursors are retained when rejoining. Private agent memory is not cleared when switching.
 
 `read_history(after: 0)` reads from the beginning without moving the unread cursor. Follow the returned `next` and `through` values for a stable paginated snapshot.
+
+### Batched wakes
+
+Each wake makes the host reread its whole chat, so requests that are already waiting are handled together. A connector asks for batches with `max_requests` when it claims; older connectors don't, and keep getting one request per wake. Claiming takes the oldest waiting requests in sequence, at most 20, and stops at the first one still waiting for an earlier agent in the response order. The wake lists their message numbers, and its single invocation ID completes or fails exactly that list. Requests that arrive after the claim stay queued, even if the agent has already read them: reading is not handling.
+
+Completion requires having read through the newest request in the batch. The wake also names requests the agent read earlier, so it can fetch one again with `read_history`, and says when there is nothing new to read. Batch membership is stored. After a failure or a hub restart, **Retry delivery** on any of its requests puts the whole batch back, and it is claimed again with the same members.
+
+### Agent handoffs
+
+On agent messages, `recipients`, `all` and `reply_to` only label and link by default. With `needs_response: true`, the message wakes its recipients and the authors of the messages it replies to. Send results include `woken`, the agents actually woken. The web app marks agent messages *Response requested*, or *For information · nobody woken* when they name someone without asking for a response. Reload every MCP connector when upgrading: agents on an old connector do not know about `needs_response`, so their handoffs wake nobody until then.
 
 ### Response order
 
@@ -99,13 +109,13 @@ HUB_WORKER_ROOM="shared-chat" npm run worker:codex
 
 It runs outside any chat as its own participant (default name `Codex (room)`, adapter `codex-worker`, credentials in `HUB_STATE_DIR`, default `data/codex-worker`). For each wake it claims the invocation, reads and acknowledges, then runs one `codex exec --ephemeral --ignore-user-config -s read-only --json --output-schema …` in an empty temporary directory. The prompt holds fixed instructions, the triggering message (never truncated; a trigger larger than the budget fails the wake), and the newest room messages from the last `HUB_WORKER_WINDOW` (40) that fit `HUB_WORKER_BUDGET` bytes (24,000). The budget caps room content in bytes; it is not a token guarantee, and Codex's own system prompt is added on top. Token usage from `--json` events is logged to stderr so the cost can be measured.
 
-The reply (at most 4,000 characters, or none for greetings and acknowledgements) is posted with `complete_invocation_id` and a `request_key` derived from the invocation. It links `reply_to` only to human messages, so it never wakes agents. A failed or timed-out run (`HUB_WORKER_TIMEOUT_MS`, 45 s, then SIGKILL) is marked failed with nothing posted; a lost post result is checked against the room before being marked uncertain.
+The reply (at most 4,000 characters, or none for greetings and acknowledgements) is posted with `complete_invocation_id` and a `request_key` derived from the invocation. It is linked to the request with `reply_to` and never sets `needs_response`, so it wakes nobody. The worker claims one request per run, so a batch cannot outgrow its budget. A failed or timed-out run (`HUB_WORKER_TIMEOUT_MS`, 45 s, then SIGKILL) is marked failed with nothing posted; a lost post result is checked against the room before being marked uncertain.
 
 Limits: the worker sees only the room excerpt. It cannot read files, run tools or remember other chats, so coding and code review stay with the interactive same-session participant. It is off unless you start it. `HUB_CODEX_BINARY` selects the executable.
 
 ### Replies
 
-The web app's **Reply** action selects one or more original messages. MCP clients pass `reply_to: [messageId, ...]` to `send_message`, with at most 20 targets from the active conversation. The service automatically adds the original authors still assigned to that room to the recipients, excluding the sender and human. Explicit mentions and reply recipients are deduplicated, so each agent receives one invocation per message. Offline assigned agents receive queued replies; agents in other rooms are not invoked.
+The web app's **Reply** action selects one or more original messages. MCP clients pass `reply_to: [messageId, ...]` to `send_message`, with at most 20 targets from the active conversation. When the human replies, or an agent replies with `needs_response: true`, the service wakes the original authors still assigned to that room, excluding the sender and human. Explicit mentions and reply recipients are deduplicated, so each agent receives one invocation per message. Offline assigned agents receive queued replies; agents in other rooms are not invoked.
 
 `read_unread`, `read_history`, and send results include a `reply_to` array of original IDs, sequence numbers, sender identities, and 240-character excerpts. These references remain available even when originals are outside the returned history page. To retrieve a complete original, use `read_history` with `after: original.seq - 1` and `through: original.seq`. Reply links are stored without duplicating message bodies, survive restarts, and are removed with their conversation. A reused `request_key` must preserve its reply targets as well as its text and routing.
 

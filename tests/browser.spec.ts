@@ -39,11 +39,13 @@ test('browser: direct access, conversation creation, mentions, pause, mobile lay
     await page.locator('#message').fill('@all Please share your progress.');await page.locator('#send').click();
     await page.locator('#thread').getByText('@all Please share your progress.',{exact:true}).waitFor();assert.equal(store.jobs(room.id).length,3);
     // MCP-style bot routing need not include literal @names in the body.
-    await call(base,backend.token,'/send',{epoch:1,text:'Please review the implementation.',recipients:[reviewer.participant.id],request_key:'bot-mention'});
+    await call(base,backend.token,'/send',{epoch:1,text:'Please review the implementation.',recipients:[reviewer.participant.id],needs_response:true,request_key:'bot-mention'});
     const botMessage=page.locator('#thread .message').filter({hasText:'Please review the implementation.'});
     await botMessage.locator('.message-mention').getByText('@Reviewer',{exact:true}).waitFor();
+    await botMessage.getByText('Response requested',{exact:true}).waitFor();
     await call(base,backend.token,'/send',{epoch:1,text:'Team update requested.',all:true,request_key:'bot-all'});
     await page.locator('#thread .message').filter({hasText:'Team update requested.'}).locator('.message-mention').getByText('@all',{exact:true}).waitFor();
+    await page.locator('#thread .message').filter({hasText:'Team update requested.'}).getByText('For information · nobody woken',{exact:true}).waitFor();
     // Historical mentions keep their names when recipients leave and after reload.
     await call(base,reviewer.token,'/disconnect',{epoch:1});
     await page.reload();await page.getByRole('button',{name:'# Website redesign'}).click();

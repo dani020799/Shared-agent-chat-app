@@ -1,5 +1,6 @@
 import { DatabaseSync } from 'node:sqlite';
 import { randomBytes, randomUUID, createHash } from 'node:crypto';
+import { MAX_BATCH } from './wake.ts';
 
 export type Row = Record<string, any>;
 export class HubError extends Error {
@@ -67,6 +68,9 @@ export class Store {
     `);
     // Rooms created before turn ordering existed have no order: recipients respond in parallel.
     if (!this.all('PRAGMA table_info(rooms)').some(c => c.name === 'turn_order')) this.run('ALTER TABLE rooms ADD COLUMN turn_order TEXT');
+    // batch_id is the ID of the invocation that leads a wake; NULL until a request is first claimed.
+    if (!this.all('PRAGMA table_info(invocations)').some(c => c.name === 'batch_id')) this.run('ALTER TABLE invocations ADD COLUMN batch_id TEXT');
+    this.db.exec('CREATE INDEX IF NOT EXISTS invocations_batch ON invocations(batch_id)');
   }
   all(sql: string, ...args: any[]): Row[] { return this.db.prepare(sql).all(...args) as Row[]; }
   one(sql: string, ...args: any[]): Row | undefined { return this.db.prepare(sql).get(...args) as Row | undefined; }
@@ -162,12 +166,15 @@ export class Store {
     });
   }
   members(roomId: string) { return this.all('SELECT id,name,role,epoch,adapter FROM participants WHERE room_id=? ORDER BY name,id', roomId); }
-  send(roomId: string, sender: { id: string; name: string }, body: unknown, recipients: unknown, all: boolean, requestKey: unknown, epoch?: number, replyTo:unknown=[]):Row & {reply_to:Row[]} {
+  send(roomId: string, sender: { id: string; name: string }, body: unknown, recipients: unknown, all: boolean, requestKey: unknown, epoch?: number, replyTo:unknown=[], needsResponse:unknown=false):Row & {reply_to:Row[];woken:Row[]} {
     const text = requireText(body, 'Message', 16_000), key = requireText(requestKey, 'Request key', 100);
     if (!Array.isArray(recipients) || recipients.some(id => typeof id !== 'string')) throw new HubError('Recipients must be participant IDs');
     if(!Array.isArray(replyTo)||replyTo.length>20||replyTo.some(id=>typeof id!=='string'||!id))throw new HubError('reply_to must contain at most 20 message IDs');
+    if (typeof needsResponse !== 'boolean') throw new HubError('needs_response must be true or false');
     const parentIds=[...new Set<string>(replyTo)].sort();
-    const routing = JSON.stringify({all,recipients:all?[]:[...new Set(recipients)].sort()});
+    // The human always wakes whoever they address. Agents must ask for it, so status updates cost nobody a turn.
+    const wakes = sender.id === 'human' || needsResponse;
+    const routing = JSON.stringify({all,recipients:all?[]:[...new Set(recipients)].sort(),...(sender.id === 'human' ? {} : {needs_response:needsResponse})});
     return this.transaction(() => {
       this.room(roomId);
       if (sender.id !== 'human') {
@@ -178,7 +185,7 @@ export class Store {
       if (existing) {
         const previous=this.all('SELECT parent_id FROM message_replies WHERE message_id=? ORDER BY parent_id',existing.id).map(r=>r.parent_id);
         if (existing.room_id !== roomId || existing.body !== text || existing.routing !== routing || JSON.stringify(previous)!==JSON.stringify(parentIds)) throw new HubError('Request key reused for another message', 409);
-        return {...existing,reply_to:this.replyContext(existing.id)};
+        return {...existing,reply_to:this.replyContext(existing.id),woken:this.woken(existing.id)};
       }
       const parents=parentIds.map(id=>{
         const parent=this.one('SELECT id,sender_id FROM messages WHERE id=? AND room_id=?',id,roomId);
@@ -195,13 +202,14 @@ export class Store {
       const seq = this.room(roomId).head, id = randomUUID();
       this.run('INSERT INTO messages(id,room_id,seq,sender_id,sender_name,body,request_key,routing) VALUES(?,?,?,?,?,?,?,?)', id, roomId, seq, sender.id, sender.name, text, key,routing);
       for(const parentId of parentIds)this.run('INSERT INTO message_replies(message_id,parent_id) VALUES(?,?)',id,parentId);
-      for (const recipient of ids) {
+      if (wakes) for (const recipient of ids) {
         const p = members.find(p => p.id === recipient)!;
         this.run('INSERT INTO invocations(id,message_id,participant_id,epoch) VALUES(?,?,?,?)', randomUUID(), id, p.id, p.epoch);
       }
-      return {...this.one('SELECT * FROM messages WHERE id=?', id)!,reply_to:this.replyContext(id)};
+      return {...this.one('SELECT * FROM messages WHERE id=?', id)!,reply_to:this.replyContext(id),woken:this.woken(id)};
     });
   }
+  woken(id: string) { return this.all('SELECT p.id,p.name FROM invocations i JOIN participants p ON p.id=i.participant_id WHERE i.message_id=? ORDER BY p.name,p.id', id).map(({id,name}) => ({id,name})); }
   replyContext(id:string) {return this.all(`SELECT p.id,p.seq,p.sender_id,p.sender_name,substr(p.body,1,240) AS excerpt
     FROM message_replies r JOIN messages p ON p.id=r.parent_id WHERE r.message_id=? ORDER BY p.seq`,id);}
   history(roomId: string, after = 0, through?: number, limit = 50) {
@@ -210,9 +218,12 @@ export class Store {
     const end = Math.min(through ?? room.head, room.head);
     const rows = this.all('SELECT * FROM messages WHERE room_id=? AND seq>? AND seq<=? ORDER BY seq LIMIT ?', roomId, after, end, Math.max(1,Math.min(100,limit)));
     const fetchedThrough=rows.at(-1)?.seq??after;
+    // Named recipients stay visible as labels even when the message woke nobody.
     const mentions = this.all(`SELECT i.message_id,p.id,p.name FROM invocations i
       JOIN participants p ON p.id=i.participant_id JOIN messages m ON m.id=i.message_id
-      WHERE m.room_id=? AND m.seq>? AND m.seq<=? ORDER BY p.name,p.id`,roomId,after,fetchedThrough);
+      WHERE m.room_id=?1 AND m.seq>?2 AND m.seq<=?3
+      UNION SELECT m.id,p.id,p.name FROM messages m, json_each(m.routing,'$.recipients') r JOIN participants p ON p.id=r.value
+      WHERE m.room_id=?1 AND m.seq>?2 AND m.seq<=?3 ORDER BY 3,2`,roomId,after,fetchedThrough);
     for (const message of rows) message.mentions=mentions.filter(p=>p.message_id===message.id).map(({id,name})=>({id,name}));
     const replies=this.all(`SELECT r.message_id,p.id,p.seq,p.sender_id,p.sender_name,substr(p.body,1,240) AS excerpt
       FROM message_replies r JOIN messages p ON p.id=r.parent_id JOIN messages m ON m.id=r.message_id
@@ -250,37 +261,66 @@ export class Store {
       return { acknowledged_through: d.to_seq };
     });
   }
-  nextInvocation(id: string): Row | undefined {
+  // The requests one wake covers, oldest first. A batch never skips ahead: it stops at the first request
+  // still waiting for an earlier agent's turn. A retried batch is claimed again with exactly its original
+  // members, so a reply to the old batch can never close a newer request.
+  nextBatch(id: string, max = MAX_BATCH): Row[] {
     const p = this.participant(id);
-    if (!p.room_id || this.room(p.room_id).paused) return undefined;
-    if (this.one("SELECT id FROM invocations WHERE participant_id=? AND epoch=? AND status IN ('notified','uncertain')", id,p.epoch)) return undefined;
-    const job = this.one(`SELECT i.*,m.seq,m.room_id FROM invocations i JOIN messages m ON m.id=i.message_id
-      WHERE i.participant_id=? AND i.epoch=? AND i.status='pending' AND m.room_id=? ORDER BY m.seq LIMIT 1`, id,p.epoch,p.room_id);
-    // Keep per-agent FIFO: a waiting oldest job holds back later ones. Order is total, so waits cannot cycle.
-    if (!job || this.waitingForTurn(job, p.room_id)) return undefined;
-    // seq identifies the trigger; through lets a later turn read replies posted by earlier turns.
-    return { ...job, through: this.room(p.room_id).head };
+    if (!p.room_id || this.room(p.room_id).paused) return [];
+    if (this.one("SELECT id FROM invocations WHERE participant_id=? AND epoch=? AND status IN ('notified','uncertain')", id,p.epoch)) return [];
+    const pending = this.all(`SELECT i.*,m.seq,m.room_id FROM invocations i JOIN messages m ON m.id=i.message_id
+      WHERE i.participant_id=? AND i.epoch=? AND i.status='pending' AND m.room_id=? ORDER BY m.seq`, id,p.epoch,p.room_id);
+    const retried = pending[0]?.batch_id;
+    if (retried) {
+      const members = pending.filter(job => job.batch_id === retried);
+      return members.some(job => this.waitingForTurn(job, p.room_id)) ? [] : members;
+    }
+    const batch: Row[] = [];
+    for (const job of pending) {
+      if (batch.length >= max || job.batch_id || this.waitingForTurn(job, p.room_id)) break;
+      batch.push(job);
+    }
+    return batch;
   }
-  claim(id: string, epoch: number): Row | null {
+  nextInvocation(id: string, max = MAX_BATCH): Row | undefined {
+    const batch = this.nextBatch(id, max), lead = batch[0];
+    if (!lead) return undefined;
+    const cursor = this.one('SELECT seq FROM cursors WHERE participant_id=? AND room_id=?', id, lead.room_id)!.seq, requests = batch.map(job => job.seq);
+    // The lead invocation's ID stands for the whole batch; through lets a later turn read replies posted by earlier turns.
+    // Having read a request does not mean it was handled, so already-read ones are still listed.
+    return { ...lead, through: this.room(lead.room_id).head, cursor, requests, already_read: requests.filter(seq => seq <= cursor) };
+  }
+  claim(id: string, epoch: number, max: unknown = MAX_BATCH): Row | null {
+    if (!Number.isSafeInteger(max) || (max as number) < 1 || (max as number) > MAX_BATCH) throw new HubError(`max_requests must be between 1 and ${MAX_BATCH}`);
     return this.transaction(() => {
-      this.active(id,epoch); const job = this.nextInvocation(id);
+      this.active(id,epoch); const job = this.nextInvocation(id, max as number);
       if (!job) return null;
-      this.run("UPDATE invocations SET status='notified' WHERE id=?", job.id);
-      return { ...job, status: 'notified' };
+      const lead = job.batch_id ?? job.id;
+      for (const member of this.nextBatch(id, max as number)) this.run("UPDATE invocations SET status='notified',batch_id=? WHERE id=?", lead, member.id);
+      return { ...job, id: lead, batch_id: lead, status: 'notified' };
     });
   }
   // Throws unless finish() would succeed; lets send-and-complete reject before posting anything.
   checkFinish(id: string, epoch: number, invocationId: unknown) {
     const p = this.active(id,epoch);
     const job = this.one('SELECT i.*,m.seq FROM invocations i JOIN messages m ON m.id=i.message_id WHERE i.id=? AND i.participant_id=? AND i.epoch=? AND m.room_id=?', invocationId,id,epoch,p.room_id);
-    if (!job || job.status !== 'notified') throw new HubError('Invocation is not active',409);
+    if (!job || job.status !== 'notified' || (job.batch_id && job.batch_id !== job.id)) throw new HubError('Invocation is not active',409);
     const cursor = this.one('SELECT seq FROM cursors WHERE participant_id=? AND room_id=?',id,p.room_id)!.seq;
-    if (cursor < job.seq) throw new HubError('Read and acknowledge context through the triggering message first',409);
+    const last = this.one('SELECT MAX(m.seq) AS seq FROM invocations i JOIN messages m ON m.id=i.message_id WHERE i.id=?1 OR i.batch_id=?1', job.id)!.seq;
+    if (cursor < last) throw new HubError(`Read and acknowledge context through message #${last} first`,409);
   }
   finish(id: string, epoch: number, invocationId: string) {
     this.checkFinish(id,epoch,invocationId);
-    this.run("UPDATE invocations SET status='completed' WHERE id=?", invocationId);
+    this.run("UPDATE invocations SET status='completed' WHERE (id=?1 OR batch_id=?1) AND status='notified'", invocationId);
     return { completed: invocationId };
+  }
+  fail(id: string, epoch: number, invocationId: unknown, status: unknown, error: unknown) {
+    this.active(id,epoch);
+    if (status !== 'failed' && status !== 'uncertain') throw new HubError('Invalid failure status');
+    // Only the wake's own ID matches (batch_id is NULL on wakes claimed before batching), so a batch never fails in part.
+    const changed = this.run("UPDATE invocations SET status=?1,error=?2 WHERE (batch_id=?3 OR (id=?3 AND batch_id IS NULL)) AND participant_id=?4 AND epoch=?5 AND status='notified'",status,String(error).slice(0,500),invocationId as string,id,epoch).changes;
+    if (!changed) throw new HubError('Invocation is not active',409);
+    return { ok: true };
   }
   jobs(roomId: string): Row[] {
     return this.all(`SELECT i.id,i.message_id,i.participant_id,i.status,i.error,m.seq,p.name FROM invocations i JOIN messages m ON m.id=i.message_id JOIN participants p ON p.id=i.participant_id WHERE m.room_id=? ORDER BY m.seq DESC LIMIT 100`,roomId)
@@ -291,7 +331,8 @@ export class Store {
     if (!job) throw new HubError('Invocation not found',404);
     const p = this.active(job.participant_id,job.epoch);
     if (p.room_id !== job.room_id || !['failed','uncertain'].includes(job.status)) throw new HubError('Only failed or uncertain active-room invocations can be retried',409);
-    this.run("UPDATE invocations SET status='pending',error=NULL WHERE id=?",id);
+    // Retry the whole wake; batch_id is kept so the same requests are claimed together again.
+    this.run("UPDATE invocations SET status='pending',error=NULL WHERE (id=?1 OR batch_id=?2) AND status IN ('failed','uncertain')",id,job.batch_id);
   }
   recover() { this.run("UPDATE invocations SET status='uncertain',error='Service restarted after notification; inspect the agent before retrying.' WHERE status='notified'"); }
   close() { this.db.close(); }

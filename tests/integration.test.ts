@@ -45,19 +45,22 @@ test('real MCP SDK handshake, separate session identities, explicit mentions, sw
     await client.connect(transport);assert.ok((await client.listTools()).tools.some(t=>t.name==='switch_conversation'));
     const a=await invoke('join_conversation',{conversation:'X',name:'A',role:'Plain text only'});
     const b=await invoke('join_conversation',{conversation:'X',name:'B',role:''});assert.notEqual(a.id,b.id);
-    await invoke('send_message',{participant_id:a.id,epoch:a.epoch,text:'@B hello',recipients:[b.id],request_key:randomUUID()});
+    await invoke('send_message',{participant_id:a.id,epoch:a.epoch,text:'@B hello',recipients:[b.id],needs_response:true,request_key:randomUUID()});
     const wake=await invoke('wait_for_message',{participant_id:b.id,timeout_seconds:2});assert.ok(wake.invocation);
     const page=await invoke('read_unread',{participant_id:b.id,epoch:b.epoch,through:wake.invocation.seq});assert.equal(page.messages.length,1);
     await invoke('acknowledge',{participant_id:b.id,epoch:b.epoch,receipt:page.receipt});
     await invoke('complete_invocation',{participant_id:b.id,epoch:b.epoch,invocation_id:wake.invocation.id});
-    const answer=await invoke('send_message',{participant_id:b.id,epoch:b.epoch,text:'Answer to A',reply_to:[page.messages[0].id],request_key:randomUUID()});
-    assert.equal(answer.reply_to[0].sender_id,a.id);
+    const answer=await invoke('send_message',{participant_id:b.id,epoch:b.epoch,text:'Answer to A',reply_to:[page.messages[0].id],needs_response:true,request_key:randomUUID()});
+    assert.equal(answer.reply_to[0].sender_id,a.id);assert.deepEqual(answer.woken,[{id:a.id,name:'A'}]);
     const replyWake=await invoke('wait_for_message',{participant_id:a.id,timeout_seconds:2});assert.equal(replyWake.invocation.seq,2);
     // Two-call wake path through the real MCP tool schemas: read with acknowledge, reply with completion.
     const replyPage=await invoke('read_unread',{participant_id:a.id,epoch:a.epoch,through:replyWake.invocation.through,acknowledge:true});
     assert.equal(replyPage.messages[1].reply_to[0].id,page.messages[0].id);assert.equal(replyPage.acknowledged_through,2);
     const done=await invoke('send_message',{participant_id:a.id,epoch:a.epoch,text:'Thanks',request_key:randomUUID(),complete_invocation_id:replyWake.invocation.id});
     assert.equal(done.completed,replyWake.invocation.id);assert.equal(s.jobs(s.participant(a.id).room_id).find(j=>j.id===replyWake.invocation.id)!.status,'completed');
+    // The real connector asks for batches and its wake names every request.
+    for(const text of ['One','Two'])await invoke('send_message',{participant_id:a.id,epoch:a.epoch,text,recipients:[b.id],needs_response:true,request_key:randomUUID()});
+    const batch=await invoke('wait_for_message',{participant_id:b.id,timeout_seconds:2});assert.deepEqual(batch.invocation.requests,[4,5]);assert.match(batch.prompt,/this wake: #4, #5\./);
     await assert.rejects(()=>invoke('join_conversation',{participant_id:b.id,conversation:'Y',name:'B',role:''}),/switch_conversation/);
     const switched=await invoke('switch_conversation',{participant_id:b.id,epoch:b.epoch,conversation:'Y'});assert.equal(switched.epoch,2);
     await assert.rejects(()=>invoke('send_message',{participant_id:b.id,epoch:1,text:'stale',request_key:randomUUID()}),/Assignment/);

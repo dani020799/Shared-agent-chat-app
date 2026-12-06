@@ -31,12 +31,12 @@ test('multi-message replies notify each author once, preserve context beyond the
     const first=s.send(room.id,a,'First request',[],false,'a',1);
     const second=s.send(room.id,a,'Second request',[],false,'b',1);
     const page=s.unread(a.id,1);s.acknowledge(a.id,1,page.receipt);
-    const reply=s.send(room.id,b,'Both completed',[a.id],false,'reply',1,[second.id,first.id,first.id]);
+    const reply=s.send(room.id,b,'Both completed',[a.id],false,'reply',1,[second.id,first.id,first.id],true);
     assert.deepEqual(reply.reply_to.map(p=>p.id),[first.id,second.id]);
     assert.equal(s.jobs(room.id).length,1);assert.equal(s.nextInvocation(a.id)?.seq,3);
     assert.equal(s.unread(a.id,1).messages[0].reply_to[0].excerpt,'First request');
-    assert.equal(s.send(room.id,b,'Both completed',[a.id],false,'reply',1,[first.id,second.id]).id,reply.id);
-    assert.throws(()=>s.send(room.id,b,'Both completed',[a.id],false,'reply',1,[first.id]),/Request key reused/);
+    assert.equal(s.send(room.id,b,'Both completed',[a.id],false,'reply',1,[first.id,second.id],true).id,reply.id);
+    assert.throws(()=>s.send(room.id,b,'Both completed',[a.id],false,'reply',1,[first.id],true),/Request key reused/);
     s.close();s=new Store(join(dir,'db'));
     assert.equal(s.history(room.id,2).messages[0].reply_to.length,2);
     s.deleteRoom(room.id);assert.equal(s.all('SELECT * FROM message_replies').length,0);
@@ -50,11 +50,11 @@ test('reply routing respects current room, human and self authors, and rejects i
     s.assign(a.id,room.name);s.assign(b.id,room.name);
     const original=s.send(room.id,a,'Question',[],false,'a',1);
     const human=s.send(room.id,{id:'human',name:'You'},'Human question',[],false,'h');
-    s.send(room.id,a,'Self followup',[],false,'self',1,[original.id]);
-    s.send(room.id,b,'Human answer',[],false,'answer',1,[human.id]);
+    s.send(room.id,a,'Self followup',[],false,'self',1,[original.id],true);
+    s.send(room.id,b,'Human answer',[],false,'answer',1,[human.id],true);
     assert.equal(s.jobs(room.id).length,0);
     s.assign(a.id,other.name,true,1);
-    s.send(room.id,b,'Late answer',[],false,'late',1,[original.id]);
+    s.send(room.id,b,'Late answer',[],false,'late',1,[original.id],true);
     assert.equal(s.jobs(room.id).length,0);assert.equal(s.nextInvocation(a.id),undefined);
     const foreign=s.send(other.id,a,'Other-room question',[],false,'foreign',2),head=s.room(room.id).head;
     for(const targets of [[foreign.id],[randomUUID()],[''],[1],null,'bad',Array(21).fill(original.id)]){
@@ -62,7 +62,7 @@ test('reply routing respects current room, human and self authors, and rejects i
       assert.equal(s.room(room.id).head,head);
     }
     s.assign(a.id,room.name,true,2);
-    s.send(room.id,b,'Welcome back',[],false,'back',1,[original.id]);
+    s.send(room.id,b,'Welcome back',[],false,'back',1,[original.id],true);
     assert.equal(s.nextInvocation(a.id)?.epoch,3);
   }finally{s.close();}
 });

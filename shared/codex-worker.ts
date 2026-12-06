@@ -79,11 +79,13 @@ export async function drain(o:WorkerOptions) {
   while (true) {
     const status = await call(o.base,o.token,'/status');
     if (!status.room_id) return;
-    const job = await call(o.base,o.token,'/claim',{epoch:status.epoch});
+    const job = await call(o.base,o.token,'/claim',{epoch:status.epoch,max_requests:1}); // One request per run, so a batch cannot outgrow the budget.
     if (!job) return;
     const epoch = job.epoch, requestKey = `worker-${job.id}`;
     let reply:string|null, replyTo:string[];
     try {
+      // max_requests does not split a batch stored earlier; answering one request would close the others unanswered.
+      if ((job.requests?.length ?? 1) > 1) throw new Error('This wake holds several requests, but the worker answers one at a time; send them again separately');
       let page;
       do page = await call(o.base,o.token,'/unread',{epoch,through:job.through,acknowledge:true}); while (page.has_more);
       // Fetch the trigger on its own: a long backlog can push it out of the recent window.
@@ -91,8 +93,7 @@ export async function drain(o:WorkerOptions) {
       if (!trigger) throw new Error('Triggering message no longer exists');
       const recent = await history(o,epoch,Math.max(0,job.through-o.window),job.through);
       reply = await runCodex(o.codex,buildPrompt(trigger,recent,o.budget),o.timeoutMs,o.log);
-      // reply_to wakes agent authors, so only link replies to the human's messages.
-      replyTo = trigger.sender_id === 'human' ? [trigger.id] : [];
+      replyTo = [trigger.id]; // Links only: without needs_response a reply wakes nobody.
     } catch (error) {
       // Nothing was posted, so a human retry is safe.
       await call(o.base,o.token,'/fail',{epoch,invocation_id:job.id,status:'failed',error:error instanceof Error?error.message:'Worker failed'}).catch(()=>{});
