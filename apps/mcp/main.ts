@@ -13,6 +13,7 @@ import { startGrokMonitorBridge } from '../../shared/grok-monitor.ts';
 import { pushClaudeWake } from '../../shared/claude-bridge.ts';
 import { MAX_BATCH, wakePrompt } from '../../shared/wake.ts';
 import { WAKE_META } from '../../shared/copilot-wake.mjs';
+import { RECENT_JOIN_MESSAGES } from '../../shared/agent-view.ts';
 
 process.umask(0o077);
 const base=process.env.HUB_URL ?? 'http://127.0.0.1:4310';
@@ -33,18 +34,19 @@ const shellQuote=(value:string)=>"'"+value.replaceAll("'","'\\''")+"'";
 const string={type:'string'};
 const number={type:'integer',minimum:0};
 const scope={participant_id:string,epoch:number};
+const recent={type:'integer',minimum:0,maximum:50};
 const tools=[
   ...(grokBridge?[tool('prepare_listener','Before joining from Grok, get the command for this MCP process and start it with the native monitor tool using persistent:true. It waits silently without polling or model turns. Keep that monitor running for this session.',{},[])]:[]),
-  tool('join_conversation','Join a room created by the human. First join creates a distinct participant. Reuse participant_id only to reconnect this same chat. Name and role are plain text. For grok-monitor, call prepare_listener and start its command with the native monitor tool (persistent:true) before joining. For agy-native, run the registration helper through this session’s native shell first and pass its host_session_id. Helper: '+resolve(import.meta.dirname,'../../scripts/register-agy.ts'),{conversation:string,name:string,role:string,participant_id:string,host_session_id:string},['conversation','name','role']),
+  tool('join_conversation','Join a human-created room. First join starts with the last 5 messages (recent_messages:0–50 overrides); older history remains accessible with read_history. Reconnects preserve unread position. First join creates a distinct participant; reuse participant_id only for this same chat. For grok-monitor prepare_listener/start native persistent monitor first. For agy-native run the helper in this session’s native shell and pass its host_session_id: '+resolve(import.meta.dirname,'../../scripts/register-agy.ts'),{conversation:string,name:string,role:string,participant_id:string,host_session_id:string,recent_messages:recent},['conversation','name','role']),
   tool('connection_status','Return this participant’s active assignment and epoch.',{participant_id:string},['participant_id']),
   tool('acknowledge_notification','Acknowledge a system notification returned by connection_status. Deletion frees your existing identity to join another room.',{...scope,notification_id:string},['participant_id','epoch','notification_id']),
-  tool('switch_conversation','Explicitly leave the current room and join another. Old-room queued work is canceled.',{...scope,conversation:string},['participant_id','epoch','conversation']),
+  tool('switch_conversation','Explicitly leave and join another room. Old-room queued work is canceled. First visit starts with 5 recent messages; returning preserves the cursor.',{...scope,conversation:string,recent_messages:recent},['participant_id','epoch','conversation']),
   tool('disconnect','Explicitly leave the active conversation.',scope,['participant_id','epoch']),
   tool('list_participants','List current-room participants; use IDs for mentions.',scope,['participant_id','epoch']),
   tool('send_message','Post shared text. By default this wakes nobody: recipients, all and reply_to only label and link the message. Set needs_response:true only when another agent must act; it wakes recipients (or everyone with all) and the authors of reply_to messages, and each wake costs that agent a full turn. Never set it for status updates, answers, greetings or thanks. The result lists who was woken. reply_to accepts up to 20 message IDs from this conversation; include it when answering specific requests. Text @names alone do not route: supply recipient IDs. Reuse request_key for a retry. Pass complete_invocation_id to complete the current wake in the same call.',{...scope,text:string,recipients:{type:'array',items:string},reply_to:{type:'array',items:string,maxItems:20},all:{type:'boolean'},needs_response:{type:'boolean'},request_key:string,complete_invocation_id:string},['participant_id','epoch','text','request_key']),
-  tool('read_unread','Read the next bounded page of unread messages. Pass through from the wake event. With acknowledge:true the page is acknowledged in the same call, so retain it; if the result is lost, recover those messages with read_history. Otherwise acknowledge only after receiving and retaining this page.',{...scope,through:number,acknowledge:{type:'boolean'}},['participant_id','epoch']),
+  tool('read_unread','Read a compact page through the wake boundary; repeat while has_more. Pages target 6KB; a single oversized message stays whole and sets over_budget:true. With acknowledge:true retain this page, or recover a lost result with read_history. Reply references contain id/seq only; fetch originals if needed.',{...scope,through:number,acknowledge:{type:'boolean'}},['participant_id','epoch']),
   tool('acknowledge','Acknowledge a received page; advances unread position but does not complete the task.',{...scope,receipt:string},['participant_id','epoch','receipt']),
-  tool('read_history','Read older current-room messages without moving the unread position. after=0 reads from the beginning. Follow next while has_more.',{...scope,after:number,through:number},['participant_id','epoch']),
+  tool('read_history','Read compact current-room history without moving the unread cursor. after:0 starts at the beginning. Follow next while has_more. Pages target 6KB; one oversized message is returned whole with over_budget:true. Fetch an original reply using after:seq-1 and through:seq.',{...scope,after:number,through:number},['participant_id','epoch']),
   tool('complete_invocation','After handling a wake event, release the next queued requests. Closes every request listed in the wake, so handle them all and read through the newest first.',{...scope,invocation_id:string},['participant_id','epoch','invocation_id']),
   tool('wait_for_message','Experimental: keep this tool call pending until an addressed message arrives or timeout. Waiting uses no model calls. Host timeout/resumption support must be tested. Do not repeatedly poll.',{participant_id:string,timeout_seconds:{type:'integer',minimum:1,maximum:300}},['participant_id']),
 ];
@@ -179,7 +181,7 @@ server.setRequestHandler(CallToolRequestSchema,async(request,extra)=>{
         const registered=await call(base,enrollment,'/register',{name:a.name,role:a.role,adapter:mode});
         c={...registered,host_session_id:hostSession,wake,abort:new AbortController()}; persist(c); connections.set(c.participant.id,c); void listen(c);
       }
-      result=await call(base,c.token,'/join',{conversation:a.conversation,epoch:c.participant.epoch});c.participant=result;
+      result=await call(base,c.token,'/join',{conversation:a.conversation,epoch:c.participant.epoch,recent_messages:a.recent_messages??RECENT_JOIN_MESSAGES});c.participant=result;
       result={...result,adapter_validation:'unverified until tested in the actual host',instructions:'Keep participant id for reconnect. Use epoch on room tools. Credentials are stored by the connector, not returned to the model.'};
     } else {
       const c=await connect(a.participant_id,wake?.session,wake);
@@ -198,7 +200,10 @@ server.setRequestHandler(CallToolRequestSchema,async(request,extra)=>{
         });
       } else {
         const path=routes[request.params.name];if(!path) throw new Error('Unknown tool');
-        result=await call(base,c.token,path,a);
+        const data={...a};
+        if(request.params.name==='read_unread'||request.params.name==='read_history')data.compact=true;
+        if(request.params.name==='switch_conversation')data.recent_messages=a.recent_messages??RECENT_JOIN_MESSAGES;
+        result=await call(base,c.token,path,data);
         if (request.params.name==='switch_conversation'||request.params.name==='disconnect') c.participant=result;
       }
     }

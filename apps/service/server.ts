@@ -63,14 +63,20 @@ export function createHub(store: Store, secrets: {adminToken:string; agentToken:
       let result: unknown;
       switch(path) {
         case '/notification-ack': result=store.acknowledgeNotification(p.id,b.notification_id);break;
-        case '/join': result = store.assign(p.id,b.conversation,false,b.epoch); break;
+        case '/join': {
+          const joined=store.assign(p.id,b.conversation,false,b.epoch,b.recent_messages);
+          result=b.recent_messages===undefined||!joined.room_id?joined:{...joined,context:store.joinContext(p.id)};break;
+        }
         case '/adapter': {
           if(p.epoch!==b.epoch)throw new HubError('Assignment changed',409);
           if(!['manual','wait','codex-queue','codex-worker','agy-native','grok-monitor','copilot-extension','claude-channel','claude-bridge'].includes(b.adapter))throw new HubError('Unknown adapter');
           store.run('UPDATE participants SET adapter=? WHERE id=?',b.adapter,p.id);
           result=store.participant(p.id);break;
         }
-        case '/switch': result = store.assign(p.id,b.conversation,true,b.epoch); break;
+        case '/switch': {
+          const joined=store.assign(p.id,b.conversation,true,b.epoch,b.recent_messages);
+          result=b.recent_messages===undefined||!joined.room_id?joined:{...joined,context:store.joinContext(p.id)};break;
+        }
         case '/disconnect': result = store.assign(p.id,null,true,b.epoch); break;
         case '/members': result = store.members(store.active(p.id,b.epoch).room_id); break;
         case '/send': {
@@ -81,8 +87,8 @@ export function createHub(store: Store, secrets: {adminToken:string; agentToken:
           const message = store.send(active.room_id,active as {id:string;name:string},b.text,b.recipients ?? [],b.all === true,b.request_key,b.epoch,b.reply_to,b.needs_response);
           result = b.complete_invocation_id !== undefined ? {...message,...store.finish(p.id,b.epoch,b.complete_invocation_id)} : message; break;
         }
-        case '/unread': result = store.unread(p.id,b.epoch,b.through,b.acknowledge === true); break;
-        case '/history': result = store.history(store.active(p.id,b.epoch).room_id,b.after ?? 0,b.through); break;
+        case '/unread': result = store.unread(p.id,b.epoch,b.through,b.acknowledge === true,b.compact === true); break;
+        case '/history': result = b.compact === true?store.agentHistory(store.active(p.id,b.epoch).room_id,b.after ?? 0,b.through):store.history(store.active(p.id,b.epoch).room_id,b.after ?? 0,b.through); break;
         case '/ack': result = store.acknowledge(p.id,b.epoch,b.receipt); break;
         // Batching is opt-in: an older connector's wake text cannot list several requests, so it keeps getting one.
         case '/claim': result = store.claim(p.id,b.epoch,b.max_requests ?? 1); break;
