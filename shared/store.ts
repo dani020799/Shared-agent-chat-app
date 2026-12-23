@@ -1,6 +1,7 @@
 import { DatabaseSync } from 'node:sqlite';
 import { randomBytes, randomUUID, createHash } from 'node:crypto';
 import { MAX_BATCH } from './wake.ts';
+import { AGENT_PAGE_BYTES, agentMessage, jsonBytes } from './agent-view.ts';
 
 export type Row = Record<string, any>;
 export class HubError extends Error {
@@ -149,7 +150,8 @@ export class Store {
     if (!Number.isSafeInteger(epoch) || p.epoch !== epoch || !p.room_id) throw new HubError('Assignment changed or disconnected; refresh status', 409);
     return p;
   }
-  assign(id: string, name: string | null, switchRoom = false, expectedEpoch?: number) {
+  assign(id: string, name: string | null, switchRoom = false, expectedEpoch?: number, recentMessages?: unknown) {
+    if(recentMessages!==undefined&&(!Number.isSafeInteger(recentMessages)||(recentMessages as number)<0||(recentMessages as number)>50))throw new HubError('recent_messages must be an integer between 0 and 50');
     return this.transaction(() => {
       const p = this.participant(id);
       if (expectedEpoch !== undefined && p.epoch !== expectedEpoch) throw new HubError('Stale assignment', 409);
@@ -161,11 +163,19 @@ export class Store {
       this.run("UPDATE invocations SET status='canceled' WHERE participant_id=? AND status IN ('pending','notified','failed','uncertain')", id);
       this.run('DELETE FROM deliveries WHERE participant_id=?', id);
       this.run('UPDATE participants SET room_id=?,epoch=epoch+1 WHERE id=?', roomId, id);
-      if (roomId) this.run('INSERT OR IGNORE INTO cursors(participant_id,room_id) VALUES(?,?)', id, roomId);
+      // A short join applies only when this identity has never had a cursor in this room.
+      // Reconnects and room returns must retain every unread request and its original cursor.
+      if (roomId) this.run('INSERT OR IGNORE INTO cursors(participant_id,room_id,seq) VALUES(?,?,?)', id, roomId,
+        recentMessages===undefined?0:Math.max(0,room!.head-(recentMessages as number)));
       return this.participant(id);
     });
   }
   members(roomId: string) { return this.all('SELECT id,name,role,epoch,adapter FROM participants WHERE room_id=? ORDER BY name,id', roomId); }
+  joinContext(id:string) {
+    const p=this.participant(id),cursor=this.one('SELECT seq FROM cursors WHERE participant_id=? AND room_id=?',id,p.room_id)!;
+    return {unread_after:cursor.seq,earlier_messages:cursor.seq,
+      instructions:'Earlier messages remain available with read_history(after:0); follow next while has_more. Reconnecting never advances your unread cursor.'};
+  }
   send(roomId: string, sender: { id: string; name: string }, body: unknown, recipients: unknown, all: boolean, requestKey: unknown, epoch?: number, replyTo:unknown=[], needsResponse:unknown=false):Row & {reply_to:Row[];woken:Row[]} {
     const text = requireText(body, 'Message', 16_000), key = requireText(requestKey, 'Request key', 100);
     if (!Array.isArray(recipients) || recipients.some(id => typeof id !== 'string')) throw new HubError('Recipients must be participant IDs');
@@ -238,10 +248,28 @@ export class Store {
     const next=messages.at(-1)?.seq??after;
     return { messages, next, through: end, has_more: next < end };
   }
-  unread(id: string, epoch: number, through?: number, acknowledge = false): Row & { messages: Row[] } {
+  agentHistory(roomId:string,after=0,through?:number) {
+    const source=this.history(roomId,after,through),messages:Row[]=[];
+    // Reserve space for unread's epoch, room, receipt/ack fields and the MCP content envelope.
+    const budget=AGENT_PAGE_BYTES-300;
+    let overBudget=false;
+    const page=()=>({messages,next:messages.at(-1)?.seq??after,through:source.through,
+      has_more:(messages.at(-1)?.seq??after)<source.through,compact:true,...(overBudget?{over_budget:true}: {})});
+    for(const row of source.messages){
+      const message:Row=agentMessage(row);
+      messages.push(message);
+      if(jsonBytes(page())<=budget)continue;
+      if(messages.length>1){messages.pop();break;}
+      // Preserve the complete body even if a single message exceeds the requested budget.
+      overBudget=true;
+      break;
+    }
+    return page();
+  }
+  unread(id: string, epoch: number, through?: number, acknowledge = false, compact = false): Row & { messages: Row[] } {
     const p = this.active(id, epoch);
     const cursor = this.one('SELECT seq FROM cursors WHERE participant_id=? AND room_id=?', id, p.room_id)!.seq;
-    const page = this.history(p.room_id, cursor, through);
+    const page = compact?this.agentHistory(p.room_id,cursor,through):this.history(p.room_id, cursor, through);
     // Opt-in: advance the cursor now and save the agent a separate acknowledge round-trip.
     if (acknowledge) {
       this.run('UPDATE cursors SET seq=MAX(seq,?) WHERE participant_id=? AND room_id=?', page.next, id, p.room_id);
